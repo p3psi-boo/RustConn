@@ -9,14 +9,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, DrawingArea, EventControllerKey, EventControllerMotion, GestureClick,
-    Label, Orientation, ToggleButton, gdk, glib,
-};
-
+use gtk4::{Box as GtkBox, Button, DrawingArea, Label, Orientation, ToggleButton, gdk, glib};
 #[cfg(feature = "vnc-embedded")]
-use super::VncClientCommand;
-use super::{EmbeddedVncWidget, VncConnectionState, find_best_standard_resolution};
+use gtk4::{EventControllerKey, EventControllerMotion, GestureClick};
+
+use super::{EmbeddedVncWidget, VncConnectionState};
+#[cfg(feature = "vnc-embedded")]
+use super::{VncClientCommand, find_best_standard_resolution};
 use crate::embedded_trait::show_status_briefly;
 use crate::i18n::{i18n, i18n_f};
 
@@ -209,6 +208,8 @@ impl EmbeddedVncWidget {
             vnc_client: Rc::new(RefCell::new(None)),
             #[cfg(feature = "vnc-embedded")]
             command_sender: Rc::new(RefCell::new(None)),
+            #[cfg(feature = "vnc-embedded")]
+            audio_player: Rc::new(RefCell::new(None)),
         };
 
         widget.setup_drawing();
@@ -405,7 +406,7 @@ impl EmbeddedVncWidget {
     #[cfg(feature = "vnc-embedded")]
     fn setup_input_handlers(&self) {
         use glib::translate::IntoGlib;
-        use rustconn_core::vnc_client::VncClientCommand;
+        use rustconn_core::vnc_client::{VncClientCommand, VncScrollPhase};
 
         // Keyboard input handler
         let key_controller = EventControllerKey::new();
@@ -461,6 +462,7 @@ impl EmbeddedVncWidget {
 
         // Track current button state for motion events
         let button_state = Rc::new(RefCell::new(0u8));
+        let pointer_pos = Rc::new(RefCell::new(None));
 
         // Mouse motion handler
         let motion_controller = EventControllerMotion::new();
@@ -473,8 +475,15 @@ impl EmbeddedVncWidget {
         let height_motion = self.height.clone();
         let vnc_width_motion = self.vnc_width.clone();
         let vnc_height_motion = self.vnc_height.clone();
+        let pointer_enter = pointer_pos.clone();
+        let pointer_leave = pointer_pos.clone();
+        let pointer_motion = pointer_pos.clone();
+
+        motion_controller.connect_enter(move |_, x, y| *pointer_enter.borrow_mut() = Some((x, y)));
+        motion_controller.connect_leave(move |_| *pointer_leave.borrow_mut() = None);
 
         motion_controller.connect_motion(move |_controller, x, y| {
+            *pointer_motion.borrow_mut() = Some((x, y));
             let current_state = *state.borrow();
             let embedded = *is_embedded.borrow();
             let view_only = config.borrow().as_ref().is_some_and(|c| c.view_only);
@@ -518,8 +527,10 @@ impl EmbeddedVncWidget {
         let height_press = self.height.clone();
         let vnc_width_press = self.vnc_width.clone();
         let vnc_height_press = self.vnc_height.clone();
+        let pointer_press = pointer_pos.clone();
 
         click_controller.connect_pressed(move |gesture, _n_press, x, y| {
+            *pointer_press.borrow_mut() = Some((x, y));
             // Grab focus on click so keyboard events are received
             if let Some(widget) = gesture.widget() {
                 widget.grab_focus();
@@ -569,8 +580,10 @@ impl EmbeddedVncWidget {
         let height_release = self.height.clone();
         let vnc_width_release = self.vnc_width.clone();
         let vnc_height_release = self.vnc_height.clone();
+        let pointer_release = pointer_pos.clone();
 
         click_controller.connect_released(move |gesture, _n_press, x, y| {
+            *pointer_release.borrow_mut() = Some((x, y));
             let current_state = *state.borrow();
             let embedded = *is_embedded.borrow();
             let view_only = config.borrow().as_ref().is_some_and(|c| c.view_only);
@@ -607,6 +620,79 @@ impl EmbeddedVncWidget {
         });
 
         self.drawing_area.add_controller(click_controller);
+
+        let scroll_controller =
+            gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+        let state = self.state.clone();
+        let is_embedded = self.is_embedded.clone();
+        let config = self.config.clone();
+        let command_sender = self.command_sender.clone();
+        let width = self.width.clone();
+        let height = self.height.clone();
+        let vnc_width = self.vnc_width.clone();
+        let vnc_height = self.vnc_height.clone();
+        let send_scroll = move |delta_x, delta_y, phase, is_continuous| {
+            let current_state = *state.borrow();
+            let embedded = *is_embedded.borrow();
+            let view_only = config.borrow().as_ref().is_some_and(|c| c.view_only);
+
+            if !super::input_allowed(embedded, current_state, view_only) {
+                return glib::Propagation::Proceed;
+            }
+
+            if let Some(sender) = command_sender.borrow().as_ref() {
+                let (widget_w, widget_h) = (*width.borrow(), *height.borrow());
+                let (vnc_w, vnc_h) = (*vnc_width.borrow(), *vnc_height.borrow());
+                let (x, y) = match *pointer_pos.borrow() {
+                    Some((x, y)) if widget_w > 0 && widget_h > 0 && vnc_w > 0 && vnc_h > 0 => {
+                        let (x, y) = transform_widget_to_vnc(
+                            x,
+                            y,
+                            f64::from(widget_w),
+                            f64::from(widget_h),
+                            f64::from(vnc_w),
+                            f64::from(vnc_h),
+                        );
+                        (crate::utils::coord_to_u16(x), crate::utils::coord_to_u16(y))
+                    }
+                    _ => (
+                        crate::utils::dimension_to_u16(vnc_w / 2),
+                        crate::utils::dimension_to_u16(vnc_h / 2),
+                    ),
+                };
+                let _ = sender.try_send(VncClientCommand::PreciseScroll {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    phase,
+                    is_continuous,
+                });
+            }
+            glib::Propagation::Stop
+        };
+
+        let begin_scroll = send_scroll.clone();
+        scroll_controller.connect_scroll_begin(move |_| {
+            begin_scroll(0.0, 0.0, VncScrollPhase::Began, true);
+        });
+        let update_scroll = send_scroll.clone();
+        scroll_controller.connect_scroll(move |controller, dx, dy| {
+            if !dx.is_finite() || !dy.is_finite() {
+                return glib::Propagation::Proceed;
+            }
+            let is_continuous = controller.unit() == gdk::ScrollUnit::Surface;
+            let phase = if is_continuous {
+                VncScrollPhase::Changed
+            } else {
+                VncScrollPhase::None
+            };
+            update_scroll(dx, -dy, phase, is_continuous)
+        });
+        scroll_controller.connect_scroll_end(move |_| {
+            send_scroll(0.0, 0.0, VncScrollPhase::Ended, true);
+        });
+        self.drawing_area.add_controller(scroll_controller);
     }
 
     /// Sets up keyboard and mouse input handlers (fallback when vnc-embedded is disabled)

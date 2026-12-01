@@ -129,6 +129,8 @@ pub struct VncConfig {
     pub port: u16,
     /// Password for authentication (stored securely, zeroized on drop)
     pub password: Option<secrecy::SecretString>,
+    pub username: Option<String>,
+    pub allow_direct_udp: bool,
     /// Desired width in pixels
     pub width: u32,
     /// Desired height in pixels
@@ -168,6 +170,8 @@ impl VncConfig {
             host: host.into(),
             port: 5900,
             password: None,
+            username: None,
+            allow_direct_udp: false,
             width: 1280,
             height: 720,
             encoding: None,

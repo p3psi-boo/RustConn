@@ -12,6 +12,8 @@
 //! - `VncCommand` channel: keyboard/mouse input, disconnect requests
 
 #[cfg(feature = "vnc-embedded")]
+mod apple;
+#[cfg(feature = "vnc-embedded")]
 mod client;
 #[cfg(feature = "vnc-embedded")]
 mod config;
@@ -27,7 +29,7 @@ pub use config::{VncClientConfig, VncEncoding};
 #[cfg(feature = "vnc-embedded")]
 pub use error::VncClientError;
 #[cfg(feature = "vnc-embedded")]
-pub use event::{VncClientCommand, VncClientEvent, VncRect};
+pub use event::{VncClientCommand, VncClientEvent, VncRect, VncScrollPhase};
 
 /// Check if embedded VNC support is available
 #[must_use]

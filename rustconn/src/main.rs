@@ -61,7 +61,7 @@ pub mod activity_coordinator;
 pub mod alert;
 mod app;
 pub mod async_utils;
-#[cfg(feature = "rdp-audio")]
+#[cfg(any(feature = "rdp-audio", feature = "vnc-embedded"))]
 pub mod audio;
 pub mod automation;
 pub mod cairo_buffer;

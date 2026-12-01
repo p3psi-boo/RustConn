@@ -158,6 +158,15 @@ pub struct EmbeddedVncWidget {
     /// Command sender for the VNC client (when vnc-embedded feature is enabled)
     #[cfg(feature = "vnc-embedded")]
     command_sender: Rc<RefCell<Option<VncCommandSender>>>,
+    #[cfg(feature = "vnc-embedded")]
+    audio_player: Rc<RefCell<Option<crate::audio::PcmAudioPlayer>>>,
+}
+
+#[cfg(feature = "vnc-embedded")]
+fn stop_audio_player(audio_player: &RefCell<Option<crate::audio::PcmAudioPlayer>>) {
+    if let Some(mut player) = audio_player.borrow_mut().take() {
+        player.stop();
+    }
 }
 
 impl EmbeddedVncWidget {
@@ -347,6 +356,8 @@ impl EmbeddedVncWidget {
     ///
     /// Returns error if connection fails or no VNC client is available
     pub fn connect(&self, config: &VncConfig) -> Result<(), EmbeddedVncError> {
+        #[cfg(feature = "vnc-embedded")]
+        stop_audio_player(&self.audio_player);
         // Store configuration
         *self.config.borrow_mut() = Some(config.clone());
 
@@ -383,17 +394,14 @@ impl EmbeddedVncWidget {
         );
 
         // Create VNC client configuration
-        let vnc_config = VncClientConfig::new(&config.host)
+        let mut vnc_config = VncClientConfig::new(&config.host)
             .with_port(config.port)
             .with_shared(true)
-            .with_view_only(config.view_only);
-
-        let mut vnc_config = if let Some(ref password) = config.password {
-            use secrecy::ExposeSecret;
-            vnc_config.with_password(password.expose_secret())
-        } else {
-            vnc_config
-        };
+            .with_view_only(config.view_only)
+            .with_clipboard_enabled(config.clipboard_enabled)
+            .with_allow_direct_udp(config.allow_direct_udp);
+        vnc_config.username.clone_from(&config.username);
+        vnc_config.password.clone_from(&config.password);
 
         // Enable MPTCP if the user toggled it — the client will attempt to
         // create an MPTCP socket and fall back to regular TCP transparently.
@@ -453,6 +461,9 @@ impl EmbeddedVncWidget {
         let vnc_width_ref = self.vnc_width.clone();
         let vnc_height_ref = self.vnc_height.clone();
         let is_embedded = self.is_embedded.clone();
+        let active_client = Rc::downgrade(&self.vnc_client);
+        let audio_player = self.audio_player.clone();
+        let mut audio_disabled = false;
         let command_sender_ref = self.command_sender.clone();
         let remote_clipboard_text = self.remote_clipboard_text.clone();
         let copy_button = self.copy_button.clone();
@@ -471,7 +482,14 @@ impl EmbeddedVncWidget {
             use rustconn_core::vnc_client::VncClientCommand;
 
             // Check if we're still in embedded mode
-            if !*is_embedded.borrow() {
+            if !*is_embedded.borrow()
+                || !active_client.upgrade().is_some_and(|active| {
+                    active
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                })
+            {
                 return glib::ControlFlow::Break;
             }
 
@@ -482,6 +500,7 @@ impl EmbeddedVncWidget {
                     return glib::ControlFlow::Continue; // skip this frame
                 }
                 Err(std::sync::TryLockError::Poisoned(_)) => {
+                    stop_audio_player(&audio_player);
                     tracing::error!("[EmbeddedVNC] Client mutex poisoned");
                     return glib::ControlFlow::Break;
                 }
@@ -519,6 +538,7 @@ impl EmbeddedVncWidget {
                         drawing_area.queue_draw();
                     }
                     VncClientEvent::Disconnected => {
+                        stop_audio_player(&audio_player);
                         tracing::debug!("[EmbeddedVNC] Disconnected");
                         *state.borrow_mut() = VncConnectionState::Disconnected;
                         toolbar_auto_hide.hide();
@@ -555,6 +575,25 @@ impl EmbeddedVncWidget {
                         }
                         drawing_area.queue_draw();
                     }
+                    VncClientEvent::AudioData {
+                        sample_rate,
+                        channels,
+                        data,
+                    } => {
+                        if !audio_disabled && *state.borrow() == VncConnectionState::Connected {
+                            let mut audio_player = audio_player.borrow_mut();
+                            let player =
+                                audio_player.get_or_insert_with(crate::audio::PcmAudioPlayer::new);
+                            match player.configure_pcm(sample_rate, channels) {
+                                Ok(()) => player.write_s16le(&data),
+                                Err(error) => {
+                                    tracing::warn!(%error, "[EmbeddedVNC] Audio playback disabled");
+                                    audio_disabled = true;
+                                    audio_player.take();
+                                }
+                            }
+                        }
+                    }
                     VncClientEvent::CopyRect { dst, src } => {
                         cairo_buffer.borrow_mut().copy_rect(
                             u32::from(src.x),
@@ -567,6 +606,7 @@ impl EmbeddedVncWidget {
                         drawing_area.queue_draw();
                     }
                     VncClientEvent::Error(msg) => {
+                        stop_audio_player(&audio_player);
                         tracing::error!("[EmbeddedVNC] Error: {}", msg);
 
                         // Handle "unexpected end of file" as a disconnect rather than a hard error
@@ -914,6 +954,7 @@ impl EmbeddedVncWidget {
     /// Disconnects from the VNC server
     #[cfg(feature = "vnc-embedded")]
     pub fn disconnect(&self) {
+        stop_audio_player(&self.audio_player);
         // Clear command sender first to stop input forwarding
         *self.command_sender.borrow_mut() = None;
 

@@ -1,31 +1,10 @@
-//! Audio playback module for RDP embedded mode
-//!
-//! This module provides audio playback functionality using `cpal` for
-//! RDP sessions with audio redirection enabled.
-//!
-//! # Architecture
-//!
-//! Audio data flows from the RDP server through `IronRDP` to this module:
-//! 1. `RdpClientEvent::AudioFormatChanged` - configures the audio stream
-//! 2. `RdpClientEvent::AudioData` - queues PCM data for playback
-//! 3. `RdpClientEvent::AudioVolume` - adjusts playback volume
-//! 4. `RdpClientEvent::AudioClose` - stops playback
-//!
-//! # Safety Notes
-//!
-//! Mutex locks in audio callbacks are safe - they protect a simple buffer and
-//! are held only briefly. Poisoning would indicate a panic in the audio thread
-//! which is unrecoverable anyway. The `unwrap()` calls in audio callbacks are
-//! intentional and documented with function-level `#[allow]` attributes.
-
-// cast_precision_loss, cast_possible_truncation, unused_self allowed at workspace level
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Stream, StreamConfig};
+use cpal::{FromSample, SizedSample, Stream, StreamConfig};
+#[cfg(feature = "rdp-audio")]
 use rustconn_core::rdp_client::AudioFormatInfo;
 use thiserror::Error;
 
@@ -37,6 +16,7 @@ pub enum AudioError {
     NoDevice,
 
     /// No audio input (microphone) device available
+    #[cfg(feature = "rdp-audio")]
     #[error("No audio input device available")]
     NoInputDevice,
 
@@ -55,12 +35,14 @@ pub enum AudioError {
 
 /// Cuts captured audio into the fixed-size 16-bit PCM packets that MS-RDPEAI
 /// Data PDUs carry, and hands each one to `send`.
+#[cfg(feature = "rdp-audio")]
 struct PacketBuilder {
     pending: Vec<u8>,
     packet_size: usize,
     send: Box<dyn FnMut(Vec<u8>) + Send>,
 }
 
+#[cfg(feature = "rdp-audio")]
 impl PacketBuilder {
     fn new(packet_size: usize, send: Box<dyn FnMut(Vec<u8>) + Send>) -> Self {
         // A zero size would never complete a packet; one sample is the floor.
@@ -85,10 +67,7 @@ impl PacketBuilder {
 }
 
 /// Converts an `f32` sample in `[-1.0, 1.0]` to 16-bit PCM.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "clamped to the i16 range before the cast"
-)]
+#[cfg(feature = "rdp-audio")]
 fn f32_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
 }
@@ -99,10 +78,12 @@ fn f32_to_i16(sample: f32) -> i16 {
 /// directly — PipeWire and PulseAudio convert — as 16-bit samples, or as
 /// `f32` converted here when the device offers only that. Capture stops when
 /// this is dropped.
+#[cfg(feature = "rdp-audio")]
 pub struct RdpMicrophone {
     _stream: Stream,
 }
 
+#[cfg(feature = "rdp-audio")]
 impl RdpMicrophone {
     /// Starts capturing, handing `send` packets of exactly `packet_size` bytes.
     ///
@@ -166,90 +147,181 @@ impl RdpMicrophone {
     }
 }
 
-/// Audio buffer for queuing PCM data
-#[derive(Debug, Default)]
+const MAX_BUFFER_SAMPLES: usize = 48_000 * 2 * 4;
+const PCM_BUFFER_MILLIS: usize = 200;
+
 struct AudioBuffer {
-    /// Queued audio samples (interleaved i16)
     samples: VecDeque<i16>,
-    /// Maximum buffer size in samples
     max_size: usize,
-    /// Whether incoming PCM data is 8-bit unsigned (converted to i16 on push).
-    /// Defaults to false (16-bit signed little-endian).
-    eight_bit: bool,
 }
 
 impl AudioBuffer {
-    /// Creates a new audio buffer with default capacity
     fn new() -> Self {
         Self {
-            samples: VecDeque::with_capacity(48_000 * 2 * 2), // ~2 seconds at 48kHz stereo
-            max_size: 48_000 * 2 * 4,                         // ~4 seconds max
-            eight_bit: false,
+            samples: VecDeque::new(),
+            max_size: MAX_BUFFER_SAMPLES,
         }
     }
 
-    /// Pushes PCM data to the buffer, converting to interleaved i16.
-    ///
-    /// 16-bit data is signed little-endian (two bytes per sample); 8-bit data
-    /// is unsigned (one byte per sample, centred on 128) and is scaled up to the
-    /// full i16 range so it plays at the correct level.
-    fn push_pcm_data(&mut self, data: &[u8]) {
-        if self.eight_bit {
-            for &byte in data {
-                let sample = (i16::from(byte) - 128) << 8;
-                self.samples.push_back(sample);
-            }
-        } else {
-            for chunk in data.as_chunks::<2>().0 {
-                let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-                self.samples.push_back(sample);
-            }
+    fn push_s16le(&mut self, data: &[u8]) {
+        self.push_samples(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes),
+        );
+    }
+
+    fn push_samples(&mut self, samples: impl ExactSizeIterator<Item = i16>) {
+        let skip = samples.len().saturating_sub(self.max_size);
+        let keep = samples.len() - skip;
+        let overflow = (self.samples.len() + keep).saturating_sub(self.max_size);
+        drop(self.samples.drain(..overflow));
+        self.samples.extend(samples.skip(skip));
+    }
+
+    fn pop_samples(&mut self, count: usize) -> impl ExactSizeIterator<Item = i16> + '_ {
+        self.samples.drain(..count.min(self.samples.len()))
+    }
+}
+
+pub struct PcmAudioPlayer {
+    buffer: Arc<Mutex<AudioBuffer>>,
+    output: Option<(Stream, StreamConfig)>,
+    volume: Arc<AtomicU32>,
+}
+
+impl PcmAudioPlayer {
+    pub fn new() -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(AudioBuffer::new())),
+            output: None,
+            volume: Arc::new(AtomicU32::new(u32::from(u16::MAX))),
+        }
+    }
+
+    pub fn configure_pcm(&mut self, sample_rate: u32, channels: u16) -> Result<(), AudioError> {
+        let config = StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|(_, active)| *active == config)
+        {
+            return Ok(());
+        }
+        self.stop();
+        if sample_rate == 0 || channels == 0 {
+            return Err(AudioError::UnsupportedFormat(format!(
+                "{sample_rate} Hz, {channels} channels"
+            )));
         }
 
-        // Trim if buffer is too large (drop oldest samples)
-        while self.samples.len() > self.max_size {
-            self.samples.pop_front();
+        if let Ok(mut buffer) = self.buffer.lock() {
+            let channels = usize::from(channels);
+            let frames = (sample_rate as usize).saturating_mul(PCM_BUFFER_MILLIS) / 1000;
+            let max_size = frames.max(1).min(MAX_BUFFER_SAMPLES / channels) * channels;
+            buffer.max_size = max_size;
+            buffer.samples.reserve_exact(max_size);
+        }
+
+        self.start_stream(config)
+    }
+
+    pub fn write_s16le(&self, pcm_bytes: &[u8]) {
+        if self.output.is_some()
+            && let Ok(mut buffer) = self.buffer.lock()
+        {
+            buffer.push_s16le(pcm_bytes);
         }
     }
 
-    /// Pops samples from the buffer for playback
-    fn pop_samples(&mut self, count: usize) -> Vec<i16> {
-        let actual_count = count.min(self.samples.len());
-        self.samples.drain(..actual_count).collect()
+    pub fn stop(&mut self) {
+        if let Some((stream, _)) = self.output.take() {
+            drop(stream);
+            tracing::debug!("[Audio] Stream stopped");
+        }
+        if let Ok(mut buffer) = self.buffer.lock() {
+            buffer.samples.clear();
+        }
     }
 
-    /// Returns the number of buffered samples
-    fn len(&self) -> usize {
-        self.samples.len()
+    fn start_stream(&mut self, config: StreamConfig) -> Result<(), AudioError> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
+        let stream = self
+            .build_output_stream::<i16>(&device, config)
+            .or_else(|_| self.build_output_stream::<f32>(&device, config))
+            .or_else(|_| self.build_output_stream::<u16>(&device, config))
+            .map_err(|error| AudioError::StreamCreation(error.to_string()))?;
+        stream
+            .play()
+            .map_err(|error| AudioError::Playback(error.to_string()))?;
+        self.output = Some((stream, config));
+        tracing::debug!("[Audio] Stream started");
+        Ok(())
     }
 
-    /// Clears the buffer
-    fn clear(&mut self) {
-        self.samples.clear();
+    fn build_output_stream<T: SizedSample + FromSample<i16>>(
+        &self,
+        device: &cpal::Device,
+        config: StreamConfig,
+    ) -> Result<Stream, cpal::Error> {
+        let buffer = Arc::clone(&self.buffer);
+        let volume = Arc::clone(&self.volume);
+        device.build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let Ok(mut buffer) = buffer.try_lock() else {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                };
+                let volume = volume.load(Ordering::Relaxed) as f32 / f32::from(u16::MAX);
+                let mut samples = buffer.pop_samples(data.len());
+                for sample in data {
+                    let scaled = (f32::from(samples.next().unwrap_or(0)) * volume) as i16;
+                    *sample = T::from_sample(scaled);
+                }
+            },
+            |error| tracing::error!("[Audio] Stream error: {}", error),
+            None,
+        )
+    }
+}
+
+impl Default for PcmAudioPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PcmAudioPlayer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 /// Audio player for RDP sessions
+#[cfg(feature = "rdp-audio")]
 pub struct RdpAudioPlayer {
-    /// Shared audio buffer
-    buffer: Arc<Mutex<AudioBuffer>>,
-    /// Current audio stream (if playing)
-    stream: Option<Stream>,
-    /// Current audio format
+    player: PcmAudioPlayer,
     format: Option<AudioFormatInfo>,
-    /// Volume as fixed-point (0-65535 maps to 0.0-1.0) - lock-free for audio callback
-    volume: Arc<AtomicU32>,
+    eight_bit: bool,
 }
 
+#[cfg(feature = "rdp-audio")]
 impl RdpAudioPlayer {
     /// Creates a new audio player
     #[must_use]
     pub fn new() -> Self {
         Self {
-            buffer: Arc::new(Mutex::new(AudioBuffer::new())),
-            stream: None,
+            player: PcmAudioPlayer::new(),
             format: None,
-            volume: Arc::new(AtomicU32::new(65535)), // Default to full volume
+            eight_bit: false,
         }
     }
 
@@ -259,10 +331,8 @@ impl RdpAudioPlayer {
     ///
     /// Returns error if audio device is not available or format is unsupported.
     pub fn configure(&mut self, format: AudioFormatInfo) -> Result<(), AudioError> {
-        // Stop existing stream
         self.stop();
 
-        // Only support PCM format
         if !format.is_pcm() {
             return Err(AudioError::UnsupportedFormat(format!(
                 "Only PCM format supported, got tag {}",
@@ -277,26 +347,8 @@ impl RdpAudioPlayer {
             format.bits_per_sample
         );
 
-        // Get default audio output device
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
-
-        // Configure stream
-        let config = StreamConfig {
-            channels: format.channels,
-            sample_rate: format.samples_per_sec,
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        // Tell the buffer how to interpret incoming PCM (8-bit unsigned vs
-        // 16-bit signed). The output stream is always i16 — 8-bit samples are
-        // converted on push — so both formats share one stream builder.
         match format.bits_per_sample {
-            8 | 16 => {
-                if let Ok(mut buf) = self.buffer.lock() {
-                    buf.eight_bit = format.bits_per_sample == 8;
-                }
-            }
+            8 | 16 => self.eight_bit = format.bits_per_sample == 8,
             _ => {
                 return Err(AudioError::UnsupportedFormat(format!(
                     "Unsupported bits per sample: {}",
@@ -305,82 +357,22 @@ impl RdpAudioPlayer {
             }
         }
 
-        // Create stream (always i16 output)
-        let buffer = Arc::clone(&self.buffer);
-        let volume = Arc::clone(&self.volume);
-        let stream = self.create_i16_stream(&device, config, buffer, volume)?;
-
-        // Start playback
-        stream
-            .play()
-            .map_err(|e| AudioError::Playback(e.to_string()))?;
-
-        self.stream = Some(stream);
+        self.player.start_stream(StreamConfig {
+            channels: format.channels,
+            sample_rate: format.samples_per_sec,
+            buffer_size: cpal::BufferSize::Default,
+        })?;
         self.format = Some(format);
-
-        tracing::debug!("[Audio] Stream started");
         Ok(())
     }
 
-    /// Creates an i16 audio stream
-    ///
-    /// # Panics
-    ///
-    /// The audio callback panics if the buffer mutex is poisoned, which indicates
-    /// an unrecoverable panic occurred in another thread while holding the lock.
-    fn create_i16_stream(
-        &self,
-        device: &cpal::Device,
-        config: StreamConfig,
-        buffer: Arc<Mutex<AudioBuffer>>,
-        volume: Arc<AtomicU32>,
-    ) -> Result<Stream, AudioError> {
-        let stream = device
-            .build_output_stream(
-                config,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    // Lock-free volume read (0-65535 range)
-                    let vol_raw = volume.load(Ordering::Relaxed);
-                    let vol = vol_raw as f32 / 65535.0;
-
-                    // Graceful degradation on poisoned mutex — fill silence
-                    let Ok(mut buf) = buffer.lock() else {
-                        for sample in data.iter_mut() {
-                            *sample = 0;
-                        }
-                        return;
-                    };
-                    let samples = buf.pop_samples(data.len());
-
-                    for (i, sample) in data.iter_mut().enumerate() {
-                        if i < samples.len() {
-                            // Apply volume
-                            let scaled = (f32::from(samples[i]) * vol) as i16;
-                            *sample = scaled;
-                        } else {
-                            // Silence if buffer underrun
-                            *sample = 0;
-                        }
-                    }
-                },
-                |err| {
-                    tracing::error!("[Audio] Stream error: {}", err);
-                },
-                None,
-            )
-            .map_err(|e| AudioError::StreamCreation(e.to_string()))?;
-
-        Ok(stream)
-    }
-
-    /// Creates a u8 audio stream (8-bit unsigned)
-    ///
-    /// # Panics
-    ///
-    /// Queues audio data for playback
     pub fn queue_data(&self, data: &[u8]) {
-        if let Ok(mut buffer) = self.buffer.lock() {
-            buffer.push_pcm_data(data);
+        if let Ok(mut buffer) = self.player.buffer.lock() {
+            if self.eight_bit {
+                buffer.push_samples(data.iter().map(|&byte| (i16::from(byte) - 128) << 8));
+            } else {
+                buffer.push_s16le(data);
+            }
         }
     }
 
@@ -391,31 +383,21 @@ impl RdpAudioPlayer {
     /// * `left` - Left channel volume (0-65535)
     /// * `right` - Right channel volume (0-65535)
     pub fn set_volume(&self, left: u16, right: u16) {
-        // Average left and right channels
         let avg = u32::midpoint(u32::from(left), u32::from(right));
-        // Store as atomic (lock-free)
-        self.volume.store(avg, Ordering::Relaxed);
+        self.player.volume.store(avg, Ordering::Relaxed);
         tracing::debug!("[Audio] Volume set to {:.1}%", avg as f32 / 65535.0 * 100.0);
     }
 
     /// Stops audio playback
     pub fn stop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            drop(stream);
-            tracing::debug!("[Audio] Stream stopped");
-        }
-
-        if let Ok(mut buffer) = self.buffer.lock() {
-            buffer.clear();
-        }
-
+        self.player.stop();
         self.format = None;
     }
 
     /// Returns true if audio is currently playing
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        self.stream.is_some()
+        self.player.output.is_some()
     }
 
     /// Returns the current audio format
@@ -427,30 +409,23 @@ impl RdpAudioPlayer {
     /// Returns the buffer fill level (0.0 - 1.0)
     #[must_use]
     pub fn buffer_level(&self) -> f32 {
-        if let Ok(buffer) = self.buffer.lock() {
-            let max = buffer.max_size;
-            if max > 0 {
-                return buffer.len() as f32 / max as f32;
-            }
+        if let Ok(buffer) = self.player.buffer.lock() {
+            return buffer.samples.len() as f32 / buffer.max_size as f32;
         }
         0.0
     }
 }
 
+#[cfg(feature = "rdp-audio")]
 impl Default for RdpAudioPlayer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for RdpAudioPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rdp-audio")]
     #[test]
     fn microphone_packets_are_cut_to_the_requested_size() {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -465,6 +440,7 @@ mod tests {
         assert_eq!(sent.lock().unwrap()[1], vec![254, 255, 3, 0, 253, 255]);
     }
 
+    #[cfg(feature = "rdp-audio")]
     #[test]
     fn f32_samples_are_clamped_to_pcm() {
         assert_eq!(super::f32_to_i16(0.0), 0);
@@ -481,16 +457,16 @@ mod tests {
 
         // Push some PCM data (4 samples = 8 bytes)
         let data = [0x00, 0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40];
-        buffer.push_pcm_data(&data);
+        buffer.push_s16le(&data);
 
-        assert_eq!(buffer.len(), 4);
+        assert_eq!(buffer.samples.len(), 4);
 
-        let samples = buffer.pop_samples(2);
+        let samples: Vec<_> = buffer.pop_samples(2).collect();
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0], 0x1000); // Little-endian
         assert_eq!(samples[1], 0x2000);
 
-        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.samples.len(), 2);
     }
 
     #[test]
@@ -501,13 +477,14 @@ mod tests {
         // Push more than max
         for i in 0..20i16 {
             let bytes = i.to_le_bytes();
-            buffer.push_pcm_data(&bytes);
+            buffer.push_s16le(&bytes);
         }
 
         // Should be trimmed to max_size
-        assert!(buffer.len() <= buffer.max_size);
+        assert!(buffer.samples.len() <= buffer.max_size);
     }
 
+    #[cfg(feature = "rdp-audio")]
     #[test]
     fn test_audio_player_creation() {
         let player = RdpAudioPlayer::new();

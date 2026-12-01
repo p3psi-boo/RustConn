@@ -1654,6 +1654,7 @@ fn launch_vnc_connection(
         notebook.set_history_entry_id(session_id, entry_id);
     }
 
+    let allow_direct_udp = ssh_tunnel.is_none();
     // Keep the tunnel alive for the duration of the session
     if let Some(tunnel) = ssh_tunnel {
         notebook.store_ssh_tunnel(session_id, tunnel);
@@ -1699,8 +1700,10 @@ fn launch_vnc_connection(
         if let Err(e) = vnc_widget.connect_with_config(
             host,
             port,
+            conn.username.as_deref(),
             password.as_ref().map(|p| p.as_str()),
             &vnc_config,
+            allow_direct_udp,
         ) {
             tracing::error!(%e, conn_name, "Failed to connect VNC session");
             sidebar.update_connection_status(&connection_id.to_string(), "failed");

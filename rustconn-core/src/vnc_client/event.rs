@@ -1,5 +1,9 @@
 //! VNC client events and commands
 
+use std::fmt;
+
+use secrecy::SecretString;
+
 /// Rectangle coordinates for VNC operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VncRect {
@@ -51,6 +55,16 @@ pub enum VncClientEvent {
         data: Vec<u8>,
     },
 
+    /// Interleaved 16-bit signed little-endian PCM.
+    AudioData {
+        /// Samples per second per channel.
+        sample_rate: u32,
+        /// Number of interleaved channels.
+        channels: u16,
+        /// PCM bytes.
+        data: Vec<u8>,
+    },
+
     /// Copy rectangle from source to destination
     CopyRect {
         /// Destination rectangle
@@ -80,8 +94,22 @@ pub enum VncClientEvent {
     Error(String),
 }
 
+/// Phase of a scroll gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VncScrollPhase {
+    /// No gesture phase, as with a discrete wheel.
+    #[default]
+    None,
+    /// The gesture began.
+    Began,
+    /// The gesture moved.
+    Changed,
+    /// The gesture ended.
+    Ended,
+}
+
 /// Commands sent from GUI to VNC client
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum VncClientCommand {
     /// Disconnect from server
     Disconnect,
@@ -111,7 +139,26 @@ pub enum VncClientCommand {
     RefreshScreen,
 
     /// Provide authentication password
-    Authenticate(String),
+    Authenticate(SecretString),
+
+    /// Scroll by signed deltas at the specified framebuffer position.
+    PreciseScroll {
+        /// Horizontal framebuffer coordinate.
+        x: u16,
+        /// Vertical framebuffer coordinate.
+        y: u16,
+        /// Horizontal scroll delta, positive to the right.
+        delta_x: f64,
+        /// Vertical scroll delta, positive upward.
+        delta_y: f64,
+        /// Phase of the scroll gesture.
+        phase: VncScrollPhase,
+        /// True for surface points, false for discrete wheel steps.
+        is_continuous: bool,
+    },
+
+    /// Toggle the Apple remote display curtain.
+    SetCurtainMode(bool),
 
     /// Request desktop size change (requires server support for `ExtendedDesktopSize`)
     SetDesktopSize {
@@ -126,6 +173,54 @@ pub enum VncClientCommand {
 
     /// Type text by emulating key presses (for paste functionality)
     TypeText(String),
+}
+
+impl fmt::Debug for VncClientCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disconnect => f.write_str("Disconnect"),
+            Self::KeyEvent { keysym, pressed } => f
+                .debug_struct("KeyEvent")
+                .field("keysym", keysym)
+                .field("pressed", pressed)
+                .finish(),
+            Self::PointerEvent { x, y, buttons } => f
+                .debug_struct("PointerEvent")
+                .field("x", x)
+                .field("y", y)
+                .field("buttons", buttons)
+                .finish(),
+            Self::ClipboardText(text) => f.debug_tuple("ClipboardText").field(text).finish(),
+            Self::RefreshScreen => f.write_str("RefreshScreen"),
+            Self::Authenticate(_) => f.write_str("Authenticate([REDACTED])"),
+            Self::PreciseScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                phase,
+                is_continuous,
+            } => f
+                .debug_struct("PreciseScroll")
+                .field("x", x)
+                .field("y", y)
+                .field("delta_x", delta_x)
+                .field("delta_y", delta_y)
+                .field("phase", phase)
+                .field("is_continuous", is_continuous)
+                .finish(),
+            Self::SetCurtainMode(enabled) => {
+                f.debug_tuple("SetCurtainMode").field(enabled).finish()
+            }
+            Self::SetDesktopSize { width, height } => f
+                .debug_struct("SetDesktopSize")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::SendCtrlAltDel => f.write_str("SendCtrlAltDel"),
+            Self::TypeText(text) => f.debug_tuple("TypeText").field(text).finish(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +261,7 @@ mod tests {
             assert_eq!(keysym, 0x61);
             assert!(pressed);
         }
+        let auth = VncClientCommand::Authenticate(SecretString::from("untellable"));
+        assert_eq!(format!("{auth:?}"), "Authenticate([REDACTED])");
     }
 }

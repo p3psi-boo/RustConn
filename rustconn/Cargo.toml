@@ -71,7 +71,6 @@ gettext-rs = { workspace = true }
 # Tracing for structured logging
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# Audio playback for RDP embedded mode
 cpal = { version = "0.18", optional = true }
 serde = { workspace = true, features = ["derive"] }
 shell-words = "1"
@@ -128,7 +127,7 @@ default = [
 tray = ["dep:ksni", "dep:resvg"]
 tray-macos = ["dep:tray-icon", "dep:muda", "dep:resvg"]
 system-keyring = ["rustconn-core/system-keyring"]
-vnc-embedded = ["rustconn-core/vnc-embedded"]
+vnc-embedded = ["rustconn-core/vnc-embedded", "dep:cpal"]
 rdp-embedded = ["rustconn-core/rdp-embedded"]
 gfx-h264 = ["rustconn-core/gfx-h264"]
 rd-gateway = ["rustconn-core/rd-gateway"]

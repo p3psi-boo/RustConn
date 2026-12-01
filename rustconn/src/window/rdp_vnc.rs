@@ -1504,6 +1504,7 @@ fn start_vnc_session_internal(
     let conn_name = conn.name.clone();
     let port = conn.port;
     let window_mode = conn.window_mode;
+    let username = conn.username.clone();
 
     // Get global variables for substitution (secret values resolved from vault)
     let global_variables = crate::state::resolve_global_variables(state_ref.settings());
@@ -1545,9 +1546,8 @@ fn start_vnc_session_internal(
     // --- SSH tunnel for jump host ---
     //
     // Three-tier resolution, as for RDP above and for the same reason (#301).
-    let (effective_host, effective_port, ssh_tunnel) = if let Some(jump_id) =
-        super::protocols::resolve_first_hop_id(&state_ref, conn)
-    {
+    let jump_host = super::protocols::resolve_first_hop_id(&state_ref, conn);
+    let (effective_host, effective_port, ssh_tunnel) = if let Some(jump_id) = jump_host {
         if let Some(jump_conn) = state_ref.get_connection(jump_id) {
             let mut jump_dest = jump_conn.host.clone();
             if let Some(user) = &jump_conn.username {
@@ -1777,8 +1777,10 @@ fn start_vnc_session_internal(
         if let Err(e) = vnc_widget.connect_with_config(
             &effective_host,
             effective_port,
+            username.as_deref(),
             Some(password),
             &vnc_config,
+            jump_host.is_none(),
         ) {
             tracing::error!(%e, connection = %conn_name, "Failed to connect VNC session");
             sidebar.update_connection_status(&connection_id.to_string(), "failed");

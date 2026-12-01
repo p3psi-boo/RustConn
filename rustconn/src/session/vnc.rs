@@ -37,7 +37,7 @@ type StateCallback = Box<dyn Fn(SessionState) + 'static>;
 /// let widget = VncSessionWidget::new();
 ///
 /// // Connect to VNC server
-/// widget.connect_with_config("192.168.1.100", 5900, None, &config);
+/// widget.connect_with_config("192.168.1.100", 5900, None, None, &config, true);
 /// ```
 #[expect(dead_code, reason = "status_container kept for GTK widget lifecycle")]
 pub struct VncSessionWidget {
@@ -231,8 +231,10 @@ impl VncSessionWidget {
         &self,
         host: &str,
         port: u16,
+        username: Option<&str>,
         password: Option<&str>,
         config: &VncConfig,
+        allow_direct_udp: bool,
     ) -> Result<(), SessionError> {
         // Check current state
         let current_state = self.state.borrow().clone();
@@ -264,6 +266,8 @@ impl VncSessionWidget {
                 .with_port(port)
                 .with_view_only(config.view_only)
                 .with_clipboard(config.clipboard_enabled);
+            embedded_config.username = username.map(str::to_owned);
+            embedded_config.allow_direct_udp = allow_direct_udp;
             embedded_config.scale_override = config.scale_override;
             embedded_config.show_local_cursor = config.show_local_cursor;
             embedded_config.accept_certificate = config.accept_certificate;

@@ -6,12 +6,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use vnc::{
     ClientKeyEvent, ClientMouseEvent, PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event,
 };
 
-use super::{VncClientCommand, VncClientConfig, VncClientError, VncClientEvent, VncRect};
+use super::apple::{self, AppleSessionExit, media::MediaSession};
+use super::{
+    VncClientCommand, VncClientConfig, VncClientError, VncClientEvent, VncRect, VncScrollPhase,
+};
 
 /// Sender for commands to the VNC client (thread-safe, non-async)
 pub type VncCommandSender = mpsc::Sender<VncClientCommand>;
@@ -60,6 +64,10 @@ impl VncClient {
     ///
     /// Returns error if client is already connected.
     pub fn connect(&mut self) -> Result<(), VncClientError> {
+        self.connect_with_probe(MediaSession::probe_hevc_available)
+    }
+
+    fn connect_with_probe(&mut self, probe_hevc: fn() -> bool) -> Result<(), VncClientError> {
         if self.connected.load(Ordering::SeqCst) {
             return Err(VncClientError::AlreadyConnected);
         }
@@ -94,7 +102,7 @@ impl VncClient {
             };
 
             rt.block_on(async move {
-                let result = run_vnc_client(config, event_tx.clone(), command_rx).await;
+                let result = run_vnc_client(&config, &event_tx, command_rx, probe_hevc).await;
                 connected.store(false, Ordering::SeqCst);
 
                 if let Err(e) = result {
@@ -225,24 +233,23 @@ impl VncClient {
 }
 
 /// Runs the VNC client protocol loop
-#[expect(
-    clippy::too_many_lines,
-    reason = "long match/dispatch over many enum variants; splitting per variant only relocates the boilerplate"
-)]
 async fn run_vnc_client(
-    config: VncClientConfig,
-    event_tx: std::sync::mpsc::Sender<VncClientEvent>,
+    config: &VncClientConfig,
+    event_tx: &std::sync::mpsc::Sender<VncClientEvent>,
     mut command_rx: mpsc::Receiver<VncClientCommand>,
+    probe_hevc: fn() -> bool,
 ) -> Result<(), VncClientError> {
-    // Connect to the server with timeout
-    tracing::warn!(
-        host = %config.host,
-        port = %config.port,
-        "VNC connection is unencrypted. Consider using SSH tunnel for security."
-    );
     let connect_timeout = std::time::Duration::from_secs(config.timeout_secs);
-    let dial = crate::connection::connect_tcp(&config.host, config.port, config.mptcp);
-    let tcp = tokio::time::timeout(connect_timeout, dial)
+    let mut retried = false;
+    loop {
+        let (tcp, banner) = tokio::time::timeout(connect_timeout, async {
+            let mut tcp =
+                crate::connection::connect_tcp(&config.host, config.port, config.mptcp).await?;
+            crate::connection::set_interactive_keepalive(&tcp, "vnc");
+            let mut banner = [0; 12];
+            tcp.read_exact(&mut banner).await?;
+            Ok::<_, std::io::Error>((tcp, banner))
+        })
         .await
         .map_err(|_| {
             VncClientError::ConnectionFailed(format!(
@@ -252,11 +259,40 @@ async fn run_vnc_client(
         })?
         .map_err(|e| VncClientError::ConnectionFailed(e.to_string()))?;
 
-    // Same rationale as RDP: a suspended machine leaves this socket half-open,
-    // and the frame loop would otherwise wait on it forever, showing a frozen
-    // desktop with no error (issue #248).
-    crate::connection::set_interactive_keepalive(&tcp, "vnc");
+        if &banner == apple::APPLE_RFB_BANNER {
+            let allow_hp = !retried && config.allow_direct_udp() && probe_hevc();
+            match Box::pin(apple::run(tcp, config, event_tx, &mut command_rx, allow_hp)).await? {
+                AppleSessionExit::Closed => return Ok(()),
+                AppleSessionExit::RetryStandard if allow_hp => retried = true,
+                AppleSessionExit::RetryStandard => {
+                    return Err(VncClientError::ProtocolError(
+                        "Apple VNC Standard session requested another retry".into(),
+                    ));
+                }
+            }
+        } else {
+            let (reader, writer) = tcp.into_split();
+            let stream = tokio::io::join(std::io::Cursor::new(banner).chain(reader), writer);
+            return run_standard_vnc(stream, config, event_tx, command_rx).await;
+        }
+    }
+}
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "long match/dispatch over many enum variants; splitting per variant only relocates the boilerplate"
+)]
+async fn run_standard_vnc(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    config: &VncClientConfig,
+    event_tx: &std::sync::mpsc::Sender<VncClientEvent>,
+    mut command_rx: mpsc::Receiver<VncClientCommand>,
+) -> Result<(), VncClientError> {
+    tracing::warn!(
+        host = %config.host,
+        port = %config.port,
+        "VNC connection is unencrypted. Consider using SSH tunnel for security."
+    );
     // Build the VNC connector
     //
     // The vnc connector's auth setter consumes an owned plain `String`; the
@@ -264,14 +300,11 @@ async fn run_vnc_client(
     // the intermediate in `Zeroizing` would not protect the stored copy — same
     // rationale as the SPICE client. Re-check on vnc crate bumps for a
     // secrecy-aware setter.
-    let password = config
-        .password
-        .as_ref()
-        .map(|p| secrecy::ExposeSecret::expose_secret(p).to_string());
-    let mut connector = VncConnector::new(tcp)
+    let password = config.password.clone();
+    let mut connector = VncConnector::new(stream)
         .set_auth_method(async move {
             if let Some(p) = password {
-                Ok(p)
+                Ok(secrecy::ExposeSecret::expose_secret(&p).to_owned())
             } else {
                 tracing::warn!("VNC connection attempted without password configured");
                 Ok(String::new())
@@ -326,6 +359,8 @@ async fn run_vnc_client(
     // Main event loop
     let mut last_refresh = std::time::Instant::now();
     let refresh_interval = std::time::Duration::from_millis(16); // ~60 FPS
+    let mut held_buttons = 0;
+    let mut surface_scroll_y = 0.0;
 
     loop {
         // Calculate time until next refresh
@@ -356,6 +391,7 @@ async fn run_vnc_client(
                                 let _ = vnc.input(event).await;
                             }
                             VncClientCommand::PointerEvent { x, y, buttons } => {
+                                held_buttons = buttons;
                                 let event = X11Event::PointerEvent(ClientMouseEvent {
                                     position_x: x,
                                     position_y: y,
@@ -363,7 +399,33 @@ async fn run_vnc_client(
                                 });
                                 let _ = vnc.input(event).await;
                             }
-                            VncClientCommand::ClipboardText(text) => {
+                            VncClientCommand::PreciseScroll { x, y, delta_y, phase, is_continuous, .. } => {
+                                if config.view_only {
+                                    continue;
+                                }
+                                let steps = if is_continuous {
+                                    if matches!(phase, VncScrollPhase::Began | VncScrollPhase::Ended) {
+                                        surface_scroll_y = 0.0;
+                                    }
+                                    surface_scroll_y += delta_y;
+                                    let steps = (surface_scroll_y / 15.0) as i32;
+                                    surface_scroll_y %= 15.0;
+                                    steps
+                                } else {
+                                    delta_y.round() as i32
+                                };
+                                let wheel_bit = if steps > 0 { 0x08 } else { 0x10 };
+                                for _ in 0..steps.unsigned_abs().min(32) {
+                                    for buttons in [held_buttons | wheel_bit, held_buttons] {
+                                        let _ = vnc.input(X11Event::PointerEvent(ClientMouseEvent {
+                                            position_x: x,
+                                            position_y: y,
+                                            bottons: buttons,
+                                        })).await;
+                                    }
+                                }
+                            }
+                            VncClientCommand::ClipboardText(text) if config.clipboard_enabled() => {
                                 let event = X11Event::CopyText(text);
                                 let _ = vnc.input(event).await;
                             }
@@ -400,7 +462,10 @@ async fn run_vnc_client(
                                 }
                                 tracing::debug!("[VNC] Typed {} characters", text.len());
                             }
-                            VncClientCommand::Authenticate(_) | VncClientCommand::Disconnect => {}
+                            VncClientCommand::Authenticate(_)
+                            | VncClientCommand::ClipboardText(_)
+                            | VncClientCommand::SetCurtainMode(_)
+                            | VncClientCommand::Disconnect => {}
                         }
                     }
                 }
@@ -529,6 +594,293 @@ impl Drop for VncClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vnc_client::apple::record::RecordLayer;
+    use aes::Aes128;
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    use md5::{Digest, Md5};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use zeroize::Zeroizing;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const RAW_FRAME: [u8; 20] = [
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 13, 42, 81, 255,
+    ];
+
+    async fn read<const N: usize>(stream: &mut TcpStream) -> [u8; N] {
+        let mut bytes = [0; N];
+        stream.read_exact(&mut bytes).await.unwrap();
+        bytes
+    }
+
+    async fn server_init(server: &mut TcpStream, apple: bool, hp: bool) {
+        let mut init = vec![
+            0, 1, 0, 1, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+        ];
+        let mut name = Vec::new();
+        if apple {
+            name.extend([0; 22]);
+            name[8] = 0x20;
+        }
+        name.extend(b"Desktop");
+        init.extend(u32::try_from(name.len()).unwrap().to_be_bytes());
+        init.extend(name);
+        server.write_all(&init).await.unwrap();
+        assert_eq!(read::<1>(server).await, [0]);
+        read::<19>(server).await;
+        assert_eq!(read::<2>(server).await, [2, 0]);
+        let count = server.read_u16().await.unwrap();
+        let mut encodings = vec![0; usize::from(count) * 4];
+        server.read_exact(&mut encodings).await.unwrap();
+        assert_eq!(
+            encodings
+                .as_chunks::<4>()
+                .0
+                .contains(&1010_i32.to_be_bytes()),
+            hp
+        );
+        if apple {
+            if hp {
+                assert_eq!(read::<4>(server).await, [0x21, 0, 0, 62]);
+                read::<62>(server).await;
+            }
+            assert_eq!(read::<1>(server).await, [0x12]);
+            read::<11>(server).await;
+            if hp {
+                assert_eq!(read::<4>(server).await, [0x0a, 0, 0, 1]);
+            }
+        }
+        assert_eq!(read::<10>(server).await, [3, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+    }
+
+    async fn apple_handshake(server: &mut TcpStream, hp: bool) -> (Vec<u8>, RecordLayer) {
+        server.write_all(apple::APPLE_RFB_BANNER).await.unwrap();
+        assert_eq!(read::<12>(server).await, *apple::APPLE_RFB_BANNER);
+        server.write_all(&[1, 30]).await.unwrap();
+        assert_eq!(read::<1>(server).await, [30]);
+        server
+            .write_all(&[0, 3, 0, 2, 0xff, 0xf1, 0, 3])
+            .await
+            .unwrap();
+        read::<128>(server).await;
+        let public = read::<2>(server).await;
+        let session_key = Zeroizing::new(<[u8; 16]>::from(Md5::digest(if public[0] == 0 {
+            &public[1..]
+        } else {
+            &public[..]
+        })));
+        server.write_all(&[0; 4]).await.unwrap();
+        assert_eq!(read::<1>(server).await, [if hp { 0xc1 } else { 0x81 }]);
+        server_init(server, true, hp).await;
+
+        let key = Zeroizing::new([42; 16]);
+        let iv = Zeroizing::new([81; 16]);
+        let cipher = Aes128::new((&*session_key).into());
+        let mut offer = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 79, 0, 0, 0, 1];
+        for mut block in [key.clone(), iv.clone()] {
+            cipher.encrypt_block((&mut *block).into());
+            offer.extend_from_slice(&block[..]);
+        }
+        (offer, RecordLayer::new(key, iv).unwrap())
+    }
+
+    async fn await_frame(client: VncClient, expect_bell: bool) {
+        tokio::task::spawn_blocking(move || {
+            let events = client.event_receiver().unwrap();
+            let mut connected = 0;
+            let mut resolution = None;
+            let mut bell = false;
+            loop {
+                match events.recv_timeout(TEST_TIMEOUT).unwrap() {
+                    VncClientEvent::Connected => connected += 1,
+                    VncClientEvent::ResolutionChanged { width, height } => {
+                        resolution = Some((width, height));
+                    }
+                    VncClientEvent::Bell => bell = true,
+                    VncClientEvent::FrameUpdate { rect, data } => {
+                        assert_eq!(rect, VncRect::new(0, 0, 1, 1));
+                        assert_eq!(data, RAW_FRAME[16..]);
+                        break;
+                    }
+                    event => panic!("unexpected event before first frame: {event:?}"),
+                }
+            }
+            assert_eq!(connected, 1);
+            assert_eq!(resolution, Some((1, 1)));
+            assert_eq!(bell, expect_bell);
+            client.send_command(VncClientCommand::Disconnect).unwrap();
+            assert!(matches!(
+                events.recv_timeout(TEST_TIMEOUT).unwrap(),
+                VncClientEvent::Disconnected
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn routes_fragmented_standard_banner_to_vnc_rs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = VncClient::new(
+            VncClientConfig::new("127.0.0.1").with_port(listener.local_addr().unwrap().port()),
+        );
+        client.connect().unwrap();
+        let commands = client.command_sender().unwrap();
+        let server = async {
+            let (mut server, _) = listener.accept().await.unwrap();
+            server.set_nodelay(true).unwrap();
+            server.write_all(b"RFB 0").await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(30), server.read_u8())
+                    .await
+                    .is_err()
+            );
+            server.write_all(b"03.008\n").await.unwrap();
+            assert_eq!(read::<12>(&mut server).await, *b"RFB 003.008\n");
+            server.write_all(&[1, 1]).await.unwrap();
+            assert_eq!(read::<1>(&mut server).await, [1]);
+            server.write_all(&[0; 4]).await.unwrap();
+            assert_eq!(read::<1>(&mut server).await, [1]);
+            server_init(&mut server, false, false).await;
+            commands
+                .send(VncClientCommand::PointerEvent {
+                    x: 0,
+                    y: 0,
+                    buttons: 0x05,
+                })
+                .await
+                .unwrap();
+            for (delta_y, phase, is_continuous) in [
+                (0.0, VncScrollPhase::Began, true),
+                (9.0, VncScrollPhase::Changed, true),
+                (6.0, VncScrollPhase::Changed, true),
+                (0.0, VncScrollPhase::Ended, true),
+                (-2.0, VncScrollPhase::None, false),
+            ] {
+                commands
+                    .send(VncClientCommand::PreciseScroll {
+                        x: 0,
+                        y: 0,
+                        delta_x: 2.0,
+                        delta_y,
+                        phase,
+                        is_continuous,
+                    })
+                    .await
+                    .unwrap();
+            }
+            for buttons in [0x05, 0x0d, 0x05, 0x15, 0x05, 0x15, 0x05] {
+                loop {
+                    match server.read_u8().await.unwrap() {
+                        3 => {
+                            read::<9>(&mut server).await;
+                        }
+                        5 => break,
+                        kind => panic!("unexpected client message: {kind}"),
+                    }
+                }
+                assert_eq!(read::<5>(&mut server).await, [buttons, 0, 0, 0, 0]);
+            }
+            server.write_all(&RAW_FRAME).await.unwrap();
+            tokio::io::copy(&mut server, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        };
+        timeout(TEST_TIMEOUT, async {
+            tokio::join!(server, await_frame(client, false))
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn serve_apple_standard(server: &mut TcpStream) {
+        let (mut offer, mut layer) = apple_handshake(server, false).await;
+        layer.seal(&RAW_FRAME[..9], &mut offer).unwrap();
+        layer.seal(&RAW_FRAME[9..], &mut offer).unwrap();
+        server.write_all(&offer).await.unwrap();
+        assert_eq!(read::<8>(server).await, [0x12, 0, 0, 2, 0, 1, 0, 0]);
+        tokio::io::copy(server, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    }
+
+    fn apple_config(listener: &TcpListener) -> VncClientConfig {
+        VncClientConfig::new("127.0.0.1")
+            .with_port(listener.local_addr().unwrap().port())
+            .with_username("viewer")
+            .with_password("loopback")
+    }
+
+    #[tokio::test]
+    async fn routes_apple_banner_and_reads_coalesced_key_switch_and_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = VncClient::new(apple_config(&listener));
+        client.connect().unwrap();
+        let server = async {
+            let (mut server, _) = listener.accept().await.unwrap();
+            serve_apple_standard(&mut server).await;
+        };
+        timeout(TEST_TIMEOUT, async {
+            tokio::join!(server, await_frame(client, false))
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_apple_standard_in_the_same_client_after_hp_answer_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = VncClient::new(apple_config(&listener).with_allow_direct_udp(true));
+        client.connect_with_probe(|| true).unwrap();
+        let server = async {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let (mut offer, mut layer) = apple_handshake(&mut server, true).await;
+            layer.seal(&[0x12, 0x34, 2], &mut offer).unwrap();
+            let port = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut media_offer = [0; 42];
+            media_offer[..10].copy_from_slice(&[0, 0, 3, 242, 0, 36, 0, 1, 0, 1]);
+            media_offer[20..22].copy_from_slice(&port.to_be_bytes());
+            let mut stream_offer = 1103_i32.to_be_bytes().to_vec();
+            stream_offer.extend_from_slice(&media_offer[6..]);
+            layer.seal(&stream_offer, &mut offer).unwrap();
+            layer.seal(&media_offer, &mut offer).unwrap();
+            server.write_all(&offer).await.unwrap();
+            assert_eq!(read::<8>(&mut server).await, [0x12, 0, 0, 2, 0, 1, 0, 0]);
+            for expected in [3, 0x12, 3, 0x1c] {
+                let header = read::<2>(&mut server).await;
+                let mut wire = vec![0; 2 + usize::from(u16::from_be_bytes(header))];
+                wire[..2].copy_from_slice(&header);
+                server.read_exact(&mut wire[2..]).await.unwrap();
+                let mut control = Zeroizing::new(Vec::new());
+                assert_eq!(
+                    layer.open_one(&wire, &mut control).unwrap(),
+                    Some(wire.len())
+                );
+                assert_eq!(control[0], expected);
+            }
+            let mut answer = Vec::new();
+            layer
+                .seal(&[0, 0, 3, 242, 0, 4, 0, 1, 0, 2], &mut answer)
+                .unwrap();
+            server.write_all(&answer).await.unwrap();
+            tokio::io::copy(&mut server, &mut tokio::io::sink())
+                .await
+                .unwrap();
+            let (mut standard, _) = listener.accept().await.unwrap();
+            serve_apple_standard(&mut standard).await;
+        };
+        Box::pin(timeout(TEST_TIMEOUT, async {
+            tokio::join!(server, await_frame(client, true))
+        }))
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn test_vnc_client_new() {

@@ -5,6 +5,16 @@ All notable changes to RustConn will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- **Connect to macOS Screen Sharing in an embedded VNC tab** — RustConn uses Apple authentication and framebuffer updates for Apple VNC servers. Direct connections can try High Performance with local FFmpeg HEVC decoding and AAC-ELD audio playback. If video negotiation fails, RustConn retries once in Standard mode without closing the tab. SSH-tunneled sessions use Standard mode. Apple sessions forward precise touchpad gestures, while conventional VNC uses wheel clicks without releasing held mouse buttons.
+
+### Fixed
+- **VNC clipboard settings and mouse buttons** — Standard VNC no longer sends local clipboard text when clipboard sharing is off. Encrypted macOS Screen Sharing sessions now map the middle and right mouse buttons correctly.
+- **Embedded VNC audio and scrolling** — macOS Screen Sharing now keeps the dedicated audio UDP route open until audio arrives, and audio playback no longer waits on a busy buffer. Precise scrolling follows macOS rounding rules, and Standard VNC no longer sends scroll input in View Only mode.
+- **macOS Screen Sharing connection setup** — RustConn now prefers the Mac's RSA1 login when the server offers it. High Performance accepts version 2 media answers, uses the framebuffer size limit for BGRA output, and waits for the server's UDP ports to open instead of falling back on the first refusal.
+- **macOS Screen Sharing High Performance video** — RustConn now restores UDP packet order, requests missing packets, and reports congestion to the Mac. Decoded video uses the stream's actual dimensions instead of stretching one display to the combined desktop size.
+
 ## [0.26.8] - 2026-11-30
 ### Added
 - **Choose where the compacted session-toolbar handle sits — [PR #468](https://github.com/totoshko88/RustConn/pull/468), contributed by @asgitcode-tech** — Settings ▸ Interface gains **Session toolbar position**: top centre (the default and the long-standing spot), top left, top right, bottom centre, bottom left or bottom right. The handle reveals the floating RDP, VNC and browser toolbar, and top centre is where the remote's own title bar and the embedded browser's tab row live, so a handle there swallows input meant for the remote. A bottom position moves the revealed strip to the bottom edge as well: the arrow points up, the strip's top corners are rounded and its shadow falls upwards. Left and right are physical sides and stay put in a right-to-left locale. The setting applies to sessions opened afterwards; terminal sessions, which have no floating toolbar, are unaffected. (`rustconn-core/src/config/settings.rs`, `rustconn/src/app.rs`, `rustconn/src/embedded_toolbar_overflow.rs`, `rustconn/src/dialogs/settings/`, `rustconn/assets/style.css`, `po/`)

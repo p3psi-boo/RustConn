@@ -16,6 +16,13 @@ pub struct VncClientConfig {
     #[serde(skip)]
     pub password: Option<SecretString>,
 
+    /// Account name for authentication methods that require one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+
+    #[serde(flatten)]
+    apple: AppleOptions,
+
     /// Preferred pixel format
     pub pixel_format: PixelFormat,
 
@@ -38,12 +45,25 @@ pub struct VncClientConfig {
     pub mptcp: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppleOptions {
+    #[serde(default = "default_true")]
+    clipboard_enabled: bool,
+    #[serde(default)]
+    allow_direct_udp: bool,
+}
+
 impl Default for VncClientConfig {
     fn default() -> Self {
         Self {
             host: String::new(),
             port: 5900,
             password: None,
+            username: None,
+            apple: AppleOptions {
+                clipboard_enabled: default_true(),
+                allow_direct_udp: false,
+            },
             pixel_format: PixelFormat::Bgra,
             // Tight is offered first: its JPEG sub-encoding is the most
             // efficient for photographic content and is now decoded to BGRA
@@ -94,6 +114,35 @@ impl VncClientConfig {
         self
     }
 
+    /// Sets the account name for Apple authentication.
+    #[must_use]
+    pub fn with_username(mut self, username: impl Into<String>) -> Self {
+        self.username = Some(username.into());
+        self
+    }
+
+    /// Enables or disables clipboard exchange.
+    #[must_use]
+    pub const fn with_clipboard_enabled(mut self, enabled: bool) -> Self {
+        self.apple.clipboard_enabled = enabled;
+        self
+    }
+
+    /// Allows or forbids direct UDP outside the TCP connection.
+    #[must_use]
+    pub const fn with_allow_direct_udp(mut self, allow: bool) -> Self {
+        self.apple.allow_direct_udp = allow;
+        self
+    }
+
+    pub(super) const fn clipboard_enabled(&self) -> bool {
+        self.apple.clipboard_enabled
+    }
+
+    pub(super) const fn allow_direct_udp(&self) -> bool {
+        self.apple.allow_direct_udp
+    }
+
     /// Sets view-only mode
     #[must_use]
     pub const fn with_view_only(mut self, view_only: bool) -> Self {
@@ -113,6 +162,10 @@ impl VncClientConfig {
     pub fn server_address(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Pixel format for VNC framebuffer

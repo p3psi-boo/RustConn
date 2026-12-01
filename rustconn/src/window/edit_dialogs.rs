@@ -757,8 +757,10 @@ fn start_quick_vnc(
         if let Err(e) = vnc_widget.connect_with_config(
             &params.host,
             params.port,
+            params.username.as_deref(),
             pw_exposed.as_ref().map(|z| z.as_str()),
             &vnc_config,
+            true,
         ) {
             tracing::error!("Failed to connect VNC session '{}': {}", params.host, e);
         }

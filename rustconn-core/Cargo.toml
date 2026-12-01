@@ -96,6 +96,10 @@ vnc-rs = { version = "0.6", optional = true }
 # JPEG decoder for VNC Tight encoding (pure Rust, no C deps). Already present
 # transitively; re-exports zune_core so no second direct dependency is needed.
 zune-jpeg = { version = "0.5.15", optional = true }
+crypto-bigint = { version = "=0.7.11", features = ["alloc", "zeroize"], optional = true }
+rsa = { version = "=0.10.0-rc.18", optional = true }
+rand = { version = "=0.10.4", default-features = false, features = ["std_rng"], optional = true }
+ctr = { version = "=0.10.1", optional = true }
 # Pure Rust RDP client for embedded RDP sessions using IronRDP (crates.io)
 # native-tls instead of rustls to match rdw approach.
 #
@@ -178,7 +182,14 @@ default = []
 # integration dependencies. Enable the following features only in crates that
 # embed clients or integrate with the host desktop keyring.
 system-keyring = ["dep:oo7", "dep:security-framework"]
-vnc-embedded = ["dep:vnc-rs", "dep:zune-jpeg"]
+vnc-embedded = [
+    "dep:vnc-rs",
+    "dep:zune-jpeg",
+    "dep:crypto-bigint",
+    "dep:rsa",
+    "dep:rand",
+    "dep:ctr",
+]
 # web-embedded enables the embedded WebKitGTK 6.0 WebView for in-tab web browsing
 web-embedded = []
 # rdp-embedded feature enables the RdpClient struct with IronRDP
